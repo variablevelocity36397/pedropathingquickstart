@@ -9,45 +9,106 @@ import org.firstinspires.ftc.robotcore.external.hardware.camera.WebcamName;
 import org.firstinspires.ftc.robotcore.external.hardware.camera.controls.WhiteBalanceControl;
 import org.firstinspires.ftc.vision.VisionPortal;
 
+/**
+ * TeleOp OpMode that uses the webcam and BallDetectionProcessor to find a colored ball
+ * and automatically steer and drive toward it using a mecanum drivetrain.
+ *
+ * Think of the robot like a dog chasing a tennis ball, using 3 simple modes (states):
+ *   - TRACKING: Finds the ball then turns to center it in the camera and drive toward it.
+ *   - HOLD: Just lost sight of the ball for a split second (maybe a glare or blink), so it pauses briefly.
+ *   - SEARCH: Hasn't seen the ball for a while, so it stops moving forward (and can optionally spin to look).
+ *
+ * Smart driving tricks built into this program:
+ *   - "Turn first, then drive": If the ball is way off to the side, forward speed slows down
+ *     so the robot lines up first instead of driving past it.
+ *   - Minimum push (MIN_POWER): Like pushing a heavy cardboard box on carpet, motors need a
+ *     small minimum shove to overcome friction before the wheels even start turning.
+ *   - Angled camera support (CAMERA_YAW_DEG): Because the camera is mounted at a 45-degree angle,
+ *     the robot mixes forward and sideways strafe power so it drives straight along the camera's view.
+ */
 @TeleOp(name = "Ball Tracker and Chase", group = "Vision")
 public class BallChasingProgram extends LinearOpMode {
 
     // =========================================================
     // TUNING CONSTANTS (For 320x240 effective resolution)
     // =========================================================
+    /** Turning strength (Proportional gain): higher = spins faster when the ball is left or right of center. */
     public static double KP_TURN = 0.002;
+    /** Forward driving strength (Proportional gain): higher = drives faster when the ball looks far away. */
     public static double KP_FORWARD = 0.0025;
+    /** Left/right "close enough" zone in pixels so the robot doesn't jitter when already lined up. */
     public static double DEADBAND_X = 25.0;
+    /** Up/down "close enough" zone in pixels so the robot stops smoothly once it reaches the ball. */
     public static double DEADBAND_Y = 25.0;
 
     // Static friction feedforward & max speed limits
+    /** Minimum motor power (10%) needed to overcome wheel friction so the robot actually starts moving. */
     public static double MIN_POWER = 0.10;
+    /** Maximum motor power cap (30% speed limit) so the robot chases smoothly without crashing. */
     public static double MAX_POWER = 0.30;
 
     // Lost-target behavior
+    /** How many milliseconds to briefly pause in HOLD mode after losing sight of the ball. */
     public static double HOLD_LAST_MS = 100;     // brief dropout bridge (coasting/overshoot risk if long)
+    /** Maximum age (in milliseconds) of a camera frame before we treat it as frozen/old data. */
     public static double STALE_FRAME_MS = 250;   // ignore detections older than this (camera froze)
+    /** Spin power used while in SEARCH mode (0.0 means stay still; e.g. 0.2 means slowly spin to look). */
     public static double SEARCH_TURN_POWER = 0.0; // set e.g. 0.2 to rotate and search when lost; 0 = stop
 
     // Camera white balance: 0 = automatic. If the image has a color tint, try a manual
     // value such as 4500 (warm/indoor) to 6500 (daylight) until colors look natural.
+    /**
+     * Camera color temperature in Kelvin (0 = automatic).
+     * Like adjusting a phone camera filter so yellow/orange gym lights don't make colors look weird.
+     */
     public static double WB_TEMPERATURE_K = 0;
 
     // 320x240 resolution coordinates
+    /** Width of the processed camera picture in pixels (320 px). */
     public static final double FRAME_WIDTH = BallDetectionProcessor.PROCESS_WIDTH;
+    /** Horizontal middle pixel of the camera picture (160 px). */
     public static final double CAMERA_CENTER_X = FRAME_WIDTH / 2.0;
+    /** Optional pixel shift left/right if the camera is not mounted directly in the center of the robot. */
     public static double CAMERA_X_OFFSET = 0.0;   // px; shift if camera is not centered on the robot
+    /**
+     * Target vertical pixel (Y) where the ball should sit when the robot is close enough to stop.
+     * In camera images, Y=0 is the top and Y=240 is the bottom, so a closer ball appears near the bottom (~190).
+     */
     public static double TARGET_Y = 190.0;        // Target near bottom of frame when ball is close
 
     // Camera is yawed relative to the robot's forward direction.
     // Positive = camera points to the RIGHT of robot forward, negative = LEFT. Flip sign if it drives the wrong way.
+    /**
+     * Angle (in degrees) that the camera is twisted compared to the robot's front.
+     * Positive means angled right; negative means angled left.
+     */
     public static double CAMERA_YAW_DEG = 45.0;
 
+    /**
+     * The three chasing modes the robot can be in:
+     *   - TRACKING: Ball is visible; actively steering and driving toward it.
+     *   - HOLD: Ball just disappeared for a tiny fraction of a second; pausing briefly.
+     *   - SEARCH: Ball is lost; stopped driving forward (or spinning to search).
+     */
     private enum State { TRACKING, HOLD, SEARCH }
 
+    /** Custom OpenCV color/shape detector that finds the ball in each camera frame. */
     private BallDetectionProcessor ballDetectionProcessor;
+    /** Video pipeline that connects "Webcam 1" to the ball detection processor. */
     private VisionPortal visionPortal;
 
+    /**
+     * Main OpMode lifecycle method (runs from INIT through PLAY until STOP).
+     *
+     * Step by step:
+     *   1. Initializes the mecanum drivetrain, webcam, ball detector, and white balance.
+     *   2. During INIT (before you press PLAY), shows live ball and HSV color numbers on
+     *      the Driver Station so you can verify the camera sees the ball properly.
+     *   3. While active, grabs the latest ball snapshot every loop, computes turn and approach
+     *      speeds, converts the approach speed for the angled camera, drives the motors, and
+     *      prints telemetry.
+     *   4. When stopped, stops all motors and closes the camera cleanly.
+     */
     @Override
     public void runOpMode() {
         MecanumDrive robotDrive = new MecanumDrive();
@@ -153,6 +214,19 @@ public class BallChasingProgram extends LinearOpMode {
      * Proportional control with a deadband and static-friction feedforward.
      * Outside the deadband, output = kS + kP*(|error| - deadband), so the P term starts at 0
      * and only the kS (MIN_POWER) step remains at the deadband edge.
+     *
+     * In plain English:
+     *   - If the error is inside the "close enough" deadband, return 0 (stop moving).
+     *   - Otherwise, start with a small boost (kS) to overcome friction, add extra speed
+     *     depending on how far off you are (kP), cap it at the speed limit (max), and keep
+     *     the same +/- direction as the error.
+     *
+     * @param error    how far away we are from the target (in pixels).
+     * @param deadband the "close enough" zone where output becomes 0.
+     * @param kP       how strongly speed grows with error.
+     * @param kS       minimum power boost to overcome wheel friction.
+     * @param max      maximum allowed speed (speed limit).
+     * @return motor power between -max and +max.
      */
     static double control(double error, double deadband, double kP, double kS, double max) {
         double absErr = Math.abs(error);
@@ -161,6 +235,10 @@ public class BallChasingProgram extends LinearOpMode {
         return Math.copySign(Math.min(magnitude, max), error);
     }
 
+    /**
+     * Waits up to 4 seconds for the webcam to start streaming, then sets its white balance
+     * (either AUTO or a fixed Kelvin temperature) so colors stay consistent under gym lights.
+     */
     private void configureCameraColor() {
         ElapsedTime wait = new ElapsedTime();
         while (!isStopRequested()
@@ -191,6 +269,13 @@ public class BallChasingProgram extends LinearOpMode {
         }
     }
 
+    /**
+     * Sends helpful ball-tracking and color-tuning diagnostics to the Driver Station screen.
+     * Tip: Aim the center crosshair at your ball during INIT and read "Center HSV" to find
+     * the best color bounds for BallDetectionProcessor.
+     *
+     * @param ball the latest BallPosition snapshot from BallDetectionProcessor.
+     */
     private void addBallTelemetry(BallDetectionProcessor.BallPosition ball) {
         if (ball.detected) {
             telemetry.addData("Ball", "x=%.1f  y=%.1f  r=%.1f  area=%.0f",
@@ -205,6 +290,12 @@ public class BallChasingProgram extends LinearOpMode {
         telemetry.addData("Detected-blob HSV", fmtHsv(ballDetectionProcessor.getBlobHsv()));
     }
 
+    /**
+     * Formats an HSV color array into an easy-to-read label like "H=25 S=180 V=210".
+     *
+     * @param hsv a 3-element array containing Hue, Saturation, and Value (or null).
+     * @return formatted text for telemetry, or "n/a" if unavailable.
+     */
     private static String fmtHsv(double[] hsv) {
         if (hsv == null || hsv.length < 3) return "n/a";
         return String.format("H=%.0f S=%.0f V=%.0f", hsv[0], hsv[1], hsv[2]);
