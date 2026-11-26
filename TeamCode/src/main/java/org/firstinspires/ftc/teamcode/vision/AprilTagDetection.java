@@ -77,7 +77,7 @@ public class AprilTagDetection {
                 .setCameraPose(cameraPosition, cameraOrientation)
                 .build();
 
-        aprilTag.setDecimation(2);
+        aprilTag.setDecimation(1);
 
         // 3. Start the Vision Portal
         VisionPortal.Builder builder = new VisionPortal.Builder();
